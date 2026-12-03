@@ -490,16 +490,22 @@ export function createWeatherWatch({ dataDir, fetchImpl = fetch, env = process.e
     }
     const read = urls.filter((url) => capCache.has(url)).length;
     if (read !== urls.length) throw new Error(`lectura_parcial_smn_${read}_de_${urls.length}`);
-    const live = now().getTime(), seen = new Set(), alerts = [];
+    const live = now().getTime(), grouped = new Map();
     for (const url of urls) {
       const alert = capCache.get(url);
       if (!alert || (alert.hasta && Date.parse(alert.hasta) < live)) continue;
       const key = `${alert.evento}|${alert.desde}|${alert.hasta}|${alert.alcance}|${alert.nivel}`;
-      if (seen.has(key)) { alerts.find((item) => item.key === key)?.poligonos.push(...alert.poligonos); continue; }
-      seen.add(key); alerts.push({ key, ...alert });
+      const group = grouped.get(key);
+      if (group) {
+        for (const polygon of alert.poligonos) group.poligonos.push(polygon);
+        continue;
+      }
+      // El agregado no puede mutar los polígonos guardados en la caché de CAP.
+      grouped.set(key, { ...alert, poligonos: [...alert.poligonos] });
     }
+    const alerts = [...grouped.values()];
     alerts.sort((a, b) => (a.alcance === b.alcance ? 0 : a.alcance === "LOCAL" ? -1 : 1) || (ORDER[b.nivel] - ORDER[a.nivel]) || String(a.desde).localeCompare(String(b.desde)));
-    return { alertas: alerts.map(({ key, ...alert }) => alert), avisos_en_el_pais: urls.length, leidos: read };
+    return { alertas: alerts, avisos_en_el_pais: urls.length, leidos: read };
   }
 
   async function forecast() {
@@ -564,7 +570,7 @@ export function createWeatherWatch({ dataDir, fetchImpl = fetch, env = process.e
   // El parte usa los mismos avisos locales del nivel, sin otra interpretación ni consumo de IA.
   async function brief(next) { return localWeatherBrief(next, now().getTime()); }
 
-  async function refresh() {
+  async function refreshOnce() {
     const at = now().toISOString();
     // Si una fuente falla, queda su último dato bueno con su hora y el aviso de que está desactualizado.
     const source = async (name, load) => {
@@ -612,11 +618,21 @@ export function createWeatherWatch({ dataDir, fetchImpl = fetch, env = process.e
     return state;
   }
 
+  // Consultas y temporizador reutilizan el mismo trabajo y sus descargas.
+  function refresh() {
+    loading ??= refreshOnce().finally(() => { loading = null; });
+    return loading;
+  }
+
   return {
     async get() {
       if (state?.policyVersion === POLICY_VERSION && state?.en && now().getTime() - Date.parse(state.en) < TTL_MS) return state;
-      loading ??= refresh().finally(() => { loading = null; });
-      return state?.policyVersion === POLICY_VERSION ? state : loading;
+      const pending = refresh();
+      if (state?.policyVersion === POLICY_VERSION) {
+        pending.catch(() => undefined);
+        return state;
+      }
+      return pending;
     },
     refresh,
   };

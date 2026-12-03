@@ -212,3 +212,48 @@ test("aviso a corto plazo del SMN: se lee aunque venga con el prefijo cap: y la 
   assert.equal(alertLevel(state({ ...outside }), NOW).grado, 1); // fuera del polígono: contexto regional
   assert.equal(alertLevel(state({ ...outside, distancia_km: 90 }), NOW).grado, 1); // lejos: sólo informativo
 });
+
+test("actualizar las alertas CAP no acumula polígonos en la caché", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "weather-cap-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const urls = ["https://ssl.smn.gob.ar/feeds/CAP/uno.xml", "https://ssl.smn.gob.ar/feeds/CAP/dos.xml"];
+  const other = "-34,-69.1 -34,-68.1 -35,-68.1 -35,-69.1 -34,-69.1";
+  let capFetches = 0;
+  const watch = createWeatherWatch({ dataDir, now: () => new Date("2026-10-06T21:00:00Z"), fetchImpl: async (url) => {
+    if (url.includes("AR.php")) return new Response(urls.join("\n"));
+    if (urls.includes(url)) {
+      capFetches++;
+      return new Response(cap(url === urls[0] ? AROUND : other));
+    }
+    return new Response("", { status: 503 });
+  } });
+  let expected;
+  for (let i = 0; i < 30; i++) {
+    const state = await watch.refresh();
+    assert.equal(state.oficial.ok, true);
+    assert.equal(state.oficial.datos.alertas.length, 1);
+    const polygons = state.oficial.datos.alertas[0].poligonos;
+    assert.equal(polygons.length, 2, "vuelta " + (i + 1));
+    assert.notDeepEqual(polygons[0], polygons[1]);
+    if (expected) assert.deepEqual(polygons, expected);
+    else expected = structuredClone(polygons);
+  }
+  assert.equal(capFetches, 2, "se mantiene el caché de documentos");
+});
+
+test("el temporizador y la consulta comparten una sola actualización de clima", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "weather-single-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  let calls = 0;
+  const watch = createWeatherWatch({ dataDir, env: {}, fetchImpl: async (url) => {
+    if (url.includes("AR.php")) calls++;
+    return new Response("", { status: 503 });
+  } });
+  const first = watch.refresh();
+  const second = watch.refresh();
+  const third = watch.get();
+  await Promise.all([first, second, third]);
+  assert.equal(calls, 1);
+  await watch.refresh();
+  assert.equal(calls, 2, "una vez terminada, permite iniciar otro ciclo");
+});
